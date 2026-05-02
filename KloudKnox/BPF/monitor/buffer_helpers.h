@@ -72,7 +72,12 @@ static __always_inline int save_ulong_to_buffer(buf_t *buf, __u64 val) {
 
 #define MAX_STR_LEN 2048
 
-static __always_inline int save_str_to_buffer(buf_t *buf, void *str) {
+// __noinline so the verifier processes the bounds check + helper-based zero
+// init + pointer arithmetic once as a standalone subprogram.  Inlining into
+// callers (e.g. save_str_arr_to_buffer × 16 in sys_enter_execve) accumulates
+// verifier complexity at the bpf_probe_read_str call and trips "R1 unbounded"
+// on kernels >= 6.8.0-110.
+__attribute__((noinline)) static int save_str_to_buffer(buf_t *buf, void *str) {
     save_type_to_buffer(buf, TYPE_STR);
 
     __u32 index = 0;
@@ -81,36 +86,23 @@ static __always_inline int save_str_to_buffer(buf_t *buf, void *str) {
 
     __u32 offset = *offset_ptr;
 
-    // Two-step bound: derive safe_off = offset + 4, then check it directly so
-    // the verifier has a single tight variable.  Computing index from 'offset'
-    // alone after one conditional can lose the map-value bound in kernel 6.x.
-#define SAVE_STR_MAX_OFFSET (MAX_BUF_LEN - 4 - MAX_STR_LEN)  /* = 6140 */
-    if (offset >= SAVE_STR_MAX_OFFSET) return -1;
-    __u32 safe_off = offset + 4;
-    // Explicit re-check on safe_off: verifier now has a tight range on the
-    // actual destination index rather than re-deriving it via arithmetic.
-    if (safe_off >= MAX_BUF_LEN - MAX_STR_LEN) return -1;  /* safe_off < 6144 */
+    // Reserve 4 bytes for the length field; zero it via bpf_probe_read so the
+    // verifier sees a typed helper write rather than a direct store on a
+    // map-value + scalar offset.
+    __u32 zero = 0;
+    if (offset + sizeof(__u32) + MAX_STR_LEN > MAX_BUF_LEN) return -1;
+    bpf_probe_read(&buf->buf[offset], sizeof(__u32), &zero);
 
-    // Zero the length slot (in case bpf_probe_read_str fails); direct store so
-    // the verifier tracks bounds inline rather than losing them through a CALL.
-    *(__u32 *)&buf->buf[offset] = 0;
-
-    int len = bpf_probe_read_str(&buf->buf[safe_off], MAX_STR_LEN, str);
-
-    // bpf_probe_read_str is a helper CALL that clobbers R1-R5.  On kernel 6.17
-    // the verifier loses the scalar range of stack-spilled locals across calls,
-    // so `offset` is treated as unbounded on reload.  Re-establish its range:
-    // mask gives verifier tight [0, MAX_BUF_LEN-1] bound, then re-check bound.
-    offset &= (MAX_BUF_LEN - 1);
-    if (offset >= SAVE_STR_MAX_OFFSET) return -1;
-
+    char *data = (char *)&buf->buf[0];
+    __u32 idx = offset + sizeof(__u32);
+    int len = bpf_probe_read_str(data + idx, MAX_STR_LEN, str);
     if (len <= 0 || offset + sizeof(__u32) + len > MAX_BUF_LEN) {
         offset += sizeof(__u32);
         bpf_map_update_elem(&st_buf_offset_map, &index, &offset, BPF_ANY);
         return -1;
     }
 
-    *(__u32 *)&buf->buf[offset] = (__u32)len;
+    bpf_probe_read(&buf->buf[offset], sizeof(__u32), &len);
 
     offset += sizeof(__u32) + len;
     if (offset > MAX_BUF_LEN) return -1;
@@ -139,7 +131,10 @@ out:
     return 0;
 }
 
-static __always_inline int save_src_to_buffer(buf_t *buf, int force) {
+// __noinline — see save_str_to_buffer for the verifier rationale.  Callers
+// like sys_enter_bind with switch (family) branches accumulate enough state
+// that the bpf_probe_read_str call inside this body is rejected when inlined.
+__attribute__((noinline)) static int save_src_to_buffer(buf_t *buf, int force) {
     __u32 host_pid = bpf_get_current_pid_tgid() >> 32;
 
     if (!force && known_source(host_pid)) {
@@ -185,33 +180,28 @@ static __always_inline int save_src_to_buffer(buf_t *buf, int force) {
     if (!offset_ptr) return -1;
 
     __u32 offset = *offset_ptr;
-    if (offset >= SAVE_STR_MAX_OFFSET) return -1;
-    __u32 safe_off = offset + 4;
-    if (safe_off >= MAX_BUF_LEN - MAX_STR_LEN) return -1;
+    if (offset + sizeof(__u32) + MAX_STR_LEN > MAX_BUF_LEN) return -1;
 
-    // reserve 4 bytes for length, then write the path string
-    int len = bpf_probe_read_str(&buf->buf[safe_off], MAX_STR_LEN, path_ptr);
-
-    // Re-establish verifier range for offset after the helper CALL.
-    offset &= (MAX_BUF_LEN - 1);
-    if (offset >= SAVE_STR_MAX_OFFSET) return -1;
-
+    // Reserve 4 bytes for length, then write the path string. char* base +
+    // pointer arithmetic — see save_str_to_buffer for verifier rationale.
+    char *data = (char *)&buf->buf[0];
+    __u32 idx = offset + sizeof(__u32);
+    int len = bpf_probe_read_str(data + idx, MAX_STR_LEN, path_ptr);
     if (len <= 0) {
-        offset += sizeof(__u32);
-        bpf_map_update_elem(&st_buf_offset_map, &index, &offset, BPF_ANY);
+        *offset_ptr += sizeof(__u32);
         return -1;
     }
 
     *(__u32 *)&buf->buf[offset] = len;
-    offset += sizeof(__u32) + len;
-    bpf_map_update_elem(&st_buf_offset_map, &index, &offset, BPF_ANY);
+    *offset_ptr += sizeof(__u32) + len;
 
     bpf_map_update_elem(&st_src_map, &host_pid, &host_pid, BPF_ANY);
 
     return 0;
 }
 
-static __always_inline int save_res_to_buffer(buf_t *buf, struct path *path) {
+// __noinline — same rationale as save_src_to_buffer.
+__attribute__((noinline)) static int save_res_to_buffer(buf_t *buf, struct path *path) {
     __u32 index = 0;
     buf_t *tmp_buf = bpf_map_lookup_elem(&st_tmp_buf_map, &index);
     if (!tmp_buf) return -1;
@@ -228,16 +218,13 @@ static __always_inline int save_res_to_buffer(buf_t *buf, struct path *path) {
     if (!offset_ptr) return -1;
 
     __u32 offset = *offset_ptr;
-    if (offset >= SAVE_STR_MAX_OFFSET) return -1;
-    __u32 safe_off = offset + 4;
-    if (safe_off >= MAX_BUF_LEN - MAX_STR_LEN) return -1;
+    if (offset + sizeof(__u32) + MAX_STR_LEN > MAX_BUF_LEN) return -1;
 
-    // reserve 4 bytes for length, then write the path string
-    int len = bpf_probe_read_str(&buf->buf[safe_off], MAX_STR_LEN, path_ptr);
-
-    // Re-establish verifier range for offset after the helper CALL.
-    offset &= (MAX_BUF_LEN - 1);
-    if (offset >= SAVE_STR_MAX_OFFSET) return -1;
+    // Reserve 4 bytes for length, then write the path string. char* base +
+    // pointer arithmetic — see save_str_to_buffer for verifier rationale.
+    char *data = (char *)&buf->buf[0];
+    __u32 idx = offset + sizeof(__u32);
+    int len = bpf_probe_read_str(data + idx, MAX_STR_LEN, path_ptr);
 
     if (len <= 0) {
         offset += sizeof(__u32);
